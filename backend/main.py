@@ -13,14 +13,13 @@
 import os
 import re
 import json
-import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, Request, Response, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from database import BACKEND_FOLDER, get_connection, create_tables
+from database import BACKEND_FOLDER, DatabaseError, get_connection, create_tables, is_unique_violation
 from security import hash_password, check_password, make_session_token, hash_token
 from email_sender import send_email
 from login_limits import (
@@ -144,10 +143,10 @@ def set_new_password(connection, user_id, new_password):
     """Save a new password and log the user out everywhere (all old sessions end)."""
     password_hash, password_salt = hash_password(new_password)
     connection.execute(
-        "UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?",
+        "UPDATE users SET password_hash = %s, password_salt = %s WHERE id = %s",
         (password_hash, password_salt, user_id),
     )
-    connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    connection.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
 
 
 def start_session(connection, user_id, request, response):
@@ -156,10 +155,10 @@ def start_session(connection, user_id, request, response):
     expires_at = now_utc() + timedelta(days=SESSION_DAYS)
 
     # Clean up old expired sessions while we're here
-    connection.execute("DELETE FROM sessions WHERE expires_at < ?", (now_utc().isoformat(),))
+    connection.execute("DELETE FROM sessions WHERE expires_at < %s", (now_utc(),))
     connection.execute(
-        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-        (hash_token(token), user_id, expires_at.isoformat()),
+        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (%s, %s, %s)",
+        (hash_token(token), user_id, expires_at),
     )
 
     response.set_cookie(
@@ -182,9 +181,9 @@ def get_logged_in_user(connection, request):
         """
         SELECT users.id, users.username, users.avatar, users.email
         FROM sessions JOIN users ON users.id = sessions.user_id
-        WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+        WHERE sessions.token_hash = %s AND sessions.expires_at > %s
         """,
-        (hash_token(token), now_utc().isoformat()),
+        (hash_token(token), now_utc()),
     ).fetchone()
     return user_row
 
@@ -207,10 +206,13 @@ def user_to_dict(user_row):
 
 def load_saved_progress(connection, user_id):
     """The progress saved on the server (empty if there is none yet)."""
-    row = connection.execute("SELECT data FROM progress WHERE user_id = ?", (user_id,)).fetchone()
+    row = connection.execute("SELECT data FROM progress WHERE user_id = %s", (user_id,)).fetchone()
     if row is None:
         return make_empty_progress()
-    return clean_progress(json.loads(row["data"]))
+    saved_data = row["data"]
+    if isinstance(saved_data, str):
+        saved_data = json.loads(saved_data)
+    return clean_progress(saved_data)
 
 
 def save_progress_for_user(connection, user_id, raw_incoming_progress):
@@ -220,8 +222,19 @@ def save_progress_for_user(connection, user_id, raw_incoming_progress):
     incoming = clean_progress(raw_incoming_progress)
     merged = merge_progress(stored, incoming)
 
+    # Which finished lessons does the server already know about?
+    known_rows = connection.execute(
+        "SELECT lesson_id FROM lesson_completions WHERE user_id = %s", (user_id,)
+    ).fetchall()
+    known_lesson_ids = []
+    for known_row in known_rows:
+        known_lesson_ids.append(known_row["lesson_id"])
+
     # Record every finished lesson the server hasn't seen yet
     for lesson_id in merged["completed"]:
+        if lesson_id in known_lesson_ids:
+            continue
+
         completed_on = merged["completed"][lesson_id]["date"]
         # Dates in the future or missing become today
         if completed_on == "" or completed_on > today_text():
@@ -229,15 +242,16 @@ def save_progress_for_user(connection, user_id, raw_incoming_progress):
 
         connection.execute(
             """
-            INSERT OR IGNORE INTO lesson_completions (user_id, lesson_id, xp_earned, completed_on)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO lesson_completions (user_id, lesson_id, xp_earned, completed_on)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (user_id, lesson_id) DO NOTHING
             """,
-            (user_id, lesson_id, calculate_lesson_xp(lesson_id, merged), completed_on),
+            (user_id, lesson_id, calculate_lesson_xp(lesson_id, merged), date.fromisoformat(completed_on)),
         )
 
     # The real XP is the sum of all finished lessons (the browser's number is ignored)
     xp_row = connection.execute(
-        "SELECT COALESCE(SUM(xp_earned), 0) AS total FROM lesson_completions WHERE user_id = ?",
+        "SELECT COALESCE(SUM(xp_earned), 0) AS total FROM lesson_completions WHERE user_id = %s",
         (user_id,),
     ).fetchone()
     merged["xp"] = xp_row["total"]
@@ -245,10 +259,10 @@ def save_progress_for_user(connection, user_id, raw_incoming_progress):
     # Save the merged progress (insert, or update if it already exists)
     connection.execute(
         """
-        INSERT INTO progress (user_id, data, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+        INSERT INTO progress (user_id, data, updated_at) VALUES (%s, %s::jsonb, %s)
+        ON CONFLICT (user_id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
         """,
-        (user_id, json.dumps(merged), now_utc().isoformat()),
+        (user_id, json.dumps(merged), now_utc()),
     )
     return merged
 
@@ -271,26 +285,27 @@ def signup(details: SignupRequest, request: Request, response: Response):
 
     connection = get_connection()
     try:
-        # Is the username free? (COLLATE NOCASE: "Asha" and "asha" are the same)
-        existing_user = connection.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        # Is the username free? ("Asha" and "asha" count as the same name)
+        existing_user = connection.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(%s)", (username,)).fetchone()
         if existing_user is not None:
             raise HTTPException(status_code=409, detail="That username is taken. Try another one!")
 
         # Is the email free?
-        existing_email = connection.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+        existing_email = connection.execute("SELECT id FROM users WHERE email = %s", (email,)).fetchone()
         if existing_email is not None:
             raise HTTPException(status_code=409, detail="That email already has an account. Try logging in, or reset your password.")
 
         # Create the user with a hashed password
         password_hash, password_salt = hash_password(details.password)
-        cursor = connection.execute(
+        new_user_row = connection.execute(
             """
             INSERT INTO users (username, email, avatar, password_hash, password_salt, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING id
             """,
-            (username, email, details.avatar, password_hash, password_salt, now_utc().isoformat()),
-        )
-        user_id = cursor.lastrowid
+            (username, email, details.avatar, password_hash, password_salt, now_utc()),
+        ).fetchone()
+        user_id = new_user_row["id"]
 
         # Keep the progress they made as a guest
         progress = save_progress_for_user(connection, user_id, details.progress)
@@ -298,9 +313,11 @@ def signup(details: SignupRequest, request: Request, response: Response):
         start_session(connection, user_id, request, response)
         connection.commit()
         return {"user": {"username": username, "avatar": details.avatar, "email": email}, "progress": progress}
-    except sqlite3.IntegrityError:
+    except DatabaseError as error:
         # Two people tried to take the same username or email at the same moment
-        raise HTTPException(status_code=409, detail="That username or email is already taken. Try another one!")
+        if is_unique_violation(error):
+            raise HTTPException(status_code=409, detail="That username or email is already taken. Try another one!")
+        raise
     finally:
         connection.close()
 
@@ -321,7 +338,7 @@ def login(details: LoginRequest, request: Request, response: Response):
             )
 
         user_row = connection.execute(
-            "SELECT id, username, avatar, email, password_hash, password_salt FROM users WHERE username = ?",
+            "SELECT id, username, avatar, email, password_hash, password_salt FROM users WHERE LOWER(username) = LOWER(%s)",
             (username,),
         ).fetchone()
 
@@ -362,14 +379,14 @@ def forgot_password(details: ForgotPasswordRequest, request: Request, background
 
     connection = get_connection()
     try:
-        user_row = connection.execute("SELECT id, username FROM users WHERE email = ?", (email,)).fetchone()
+        user_row = connection.execute("SELECT id, username FROM users WHERE email = %s", (email,)).fetchone()
         if user_row is None:
             return same_answer
 
         # Not more than 3 reset emails per hour for one account
-        one_hour_ago = (now_utc() - timedelta(hours=1)).isoformat()
+        one_hour_ago = (now_utc() - timedelta(hours=1))
         recent_count = connection.execute(
-            "SELECT COUNT(*) AS total FROM password_resets WHERE user_id = ? AND created_at > ?",
+            "SELECT COUNT(*) AS total FROM password_resets WHERE user_id = %s AND created_at > %s",
             (user_row["id"], one_hour_ago),
         ).fetchone()["total"]
         if recent_count >= MAX_RESET_EMAILS_PER_HOUR:
@@ -378,12 +395,12 @@ def forgot_password(details: ForgotPasswordRequest, request: Request, background
         # Make a one-time token. The database only gets its hash.
         token = make_session_token()
         connection.execute(
-            "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (%s, %s, %s, %s)",
             (
                 hash_token(token),
                 user_row["id"],
-                now_utc().isoformat(),
-                (now_utc() + timedelta(minutes=RESET_LINK_MINUTES)).isoformat(),
+                now_utc(),
+                (now_utc() + timedelta(minutes=RESET_LINK_MINUTES)),
             ),
         )
         connection.commit()
@@ -422,9 +439,9 @@ def reset_password(details: ResetPasswordRequest, request: Request, response: Re
             """
             SELECT password_resets.user_id, users.username
             FROM password_resets JOIN users ON users.id = password_resets.user_id
-            WHERE password_resets.token_hash = ? AND password_resets.used = 0 AND password_resets.expires_at > ?
+            WHERE password_resets.token_hash = %s AND password_resets.used = FALSE AND password_resets.expires_at > %s
             """,
-            (hash_token(details.token), now_utc().isoformat()),
+            (hash_token(details.token), now_utc()),
         ).fetchone()
 
         if reset_row is None:
@@ -434,7 +451,7 @@ def reset_password(details: ResetPasswordRequest, request: Request, response: Re
 
         # Save the new password, end all old sessions, and use up ALL reset links of this user
         set_new_password(connection, user_id, details.new_password)
-        connection.execute("UPDATE password_resets SET used = 1 WHERE user_id = ?", (user_id,))
+        connection.execute("UPDATE password_resets SET used = TRUE WHERE user_id = %s", (user_id,))
 
         # The real owner is back, so remove the lock from wrong tries
         clear_failed_logins(connection, reset_row["username"])
@@ -443,7 +460,7 @@ def reset_password(details: ResetPasswordRequest, request: Request, response: Re
         start_session(connection, user_id, request, response)
         connection.commit()
 
-        user_row = connection.execute("SELECT username, avatar, email FROM users WHERE id = ?", (user_id,)).fetchone()
+        user_row = connection.execute("SELECT username, avatar, email FROM users WHERE id = %s", (user_id,)).fetchone()
         return {"user": user_to_dict(user_row)}
     finally:
         connection.close()
@@ -458,7 +475,7 @@ def change_password(details: ChangePasswordRequest, request: Request, response: 
     try:
         user_row = require_logged_in_user(connection, request)
         password_row = connection.execute(
-            "SELECT password_hash, password_salt FROM users WHERE id = ?", (user_row["id"],)
+            "SELECT password_hash, password_salt FROM users WHERE id = %s", (user_row["id"],)
         ).fetchone()
 
         if not check_password(details.current_password, password_row["password_hash"], password_row["password_salt"]):
@@ -484,7 +501,7 @@ def change_email(details: ChangeEmailRequest, request: Request):
     try:
         user_row = require_logged_in_user(connection, request)
         password_row = connection.execute(
-            "SELECT password_hash, password_salt FROM users WHERE id = ?", (user_row["id"],)
+            "SELECT password_hash, password_salt FROM users WHERE id = %s", (user_row["id"],)
         ).fetchone()
 
         if not check_password(details.password, password_row["password_hash"], password_row["password_salt"]):
@@ -492,12 +509,12 @@ def change_email(details: ChangeEmailRequest, request: Request):
 
         # The email must not belong to someone else
         other_user = connection.execute(
-            "SELECT id FROM users WHERE email = ? AND id != ?", (email, user_row["id"])
+            "SELECT id FROM users WHERE email = %s AND id != %s", (email, user_row["id"])
         ).fetchone()
         if other_user is not None:
             raise HTTPException(status_code=409, detail="That email is already used by another account.")
 
-        connection.execute("UPDATE users SET email = ? WHERE id = ?", (email, user_row["id"]))
+        connection.execute("UPDATE users SET email = %s WHERE id = %s", (email, user_row["id"]))
         connection.commit()
         return {"email": email}
     finally:
@@ -510,7 +527,7 @@ def logout(request: Request, response: Response):
     if token:
         connection = get_connection()
         try:
-            connection.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),))
+            connection.execute("DELETE FROM sessions WHERE token_hash = %s", (hash_token(token),))
             connection.commit()
         finally:
             connection.close()
@@ -526,7 +543,7 @@ def who_am_i(request: Request):
         user_row = require_logged_in_user(connection, request)
         progress = load_saved_progress(connection, user_row["id"])
         progress["xp"] = connection.execute(
-            "SELECT COALESCE(SUM(xp_earned), 0) AS total FROM lesson_completions WHERE user_id = ?",
+            "SELECT COALESCE(SUM(xp_earned), 0) AS total FROM lesson_completions WHERE user_id = %s",
             (user_row["id"],),
         ).fetchone()["total"]
         return {"user": user_to_dict(user_row), "progress": progress}
@@ -555,10 +572,10 @@ def save_progress(details: ProgressRequest, request: Request):
 def leaderboard(request: Request, period: str = "week"):
     """Top students by XP. period = "week" (last 7 days) or "all" (all time)."""
     if period == "week":
-        start_date = days_ago_text(6)     # today + the 6 days before = 7 days
+        start_date = date.fromisoformat(days_ago_text(6))   # today + the 6 days before = 7 days
     else:
         period = "all"
-        start_date = "0000-00-00"         # every date is after this
+        start_date = date(1, 1, 1)                          # every date is after this
 
     connection = get_connection()
     try:
@@ -566,16 +583,16 @@ def leaderboard(request: Request, period: str = "week"):
             """
             SELECT users.username,
                    users.avatar,
-                   SUM(CASE WHEN completions.completed_on >= ? THEN completions.xp_earned ELSE 0 END) AS period_xp,
+                   SUM(CASE WHEN completions.completed_on >= %s THEN completions.xp_earned ELSE 0 END) AS period_xp,
                    SUM(completions.xp_earned) AS total_xp,
                    COUNT(completions.lesson_id) AS lessons_done
             FROM users
             JOIN lesson_completions AS completions ON completions.user_id = users.id
             GROUP BY users.id
-            HAVING period_xp > 0
+            HAVING SUM(CASE WHEN completions.completed_on >= %s THEN completions.xp_earned ELSE 0 END) > 0
             ORDER BY period_xp DESC, lessons_done DESC, users.created_at ASC
             """,
-            (start_date,),
+            (start_date, start_date),
         ).fetchall()
 
         # Give each student a rank. Students with the same XP share a rank.

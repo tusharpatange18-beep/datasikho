@@ -3,17 +3,23 @@
 Learn Data Science, Machine Learning and Deep Learning by writing real Python code in the browser.
 Students teach **Bitto the robot** to become an AI. Every lesson has a short story, an explanation, an example and a coding challenge that is checked automatically. They earn XP, levels, badges and daily streaks, compete on a leaderboard, and get a certificate at the end.
 
-Real Python (with NumPy, Pandas, Matplotlib and scikit-learn) runs inside the student's browser using [Pyodide](https://pyodide.org). The small FastAPI server is only used for accounts, saving progress and the leaderboard.
+Real Python (with NumPy, Pandas, Matplotlib and scikit-learn) runs inside the student's browser using [Pyodide](https://pyodide.org). The small FastAPI server is only used for accounts, saving progress and the leaderboard. Its data is stored in a PostgreSQL database hosted on [Neon](https://neon.tech).
 
 ## How to run it
 
-First time only (from the `backend` folder):
+First time only:
+
+1. Create a free project on [neon.tech](https://neon.tech). In the Neon dashboard, click **Connect** and copy the connection string. It looks like `postgresql://user:password@ep-xxxx.aws.neon.tech/neondb?sslmode=require`.
+2. Copy `backend/.env.example` to `backend/.env` and paste the connection string after `DATABASE_URL=`.
+3. Install the Python packages:
 
 ```
 cd backend
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
+
+The tables are created automatically the first time the server starts.
 
 Every time:
 
@@ -94,14 +100,16 @@ Frontend (`frontend/`):
 Backend (`backend/`):
 
 - `main.py`: the FastAPI app (API routes, and it serves the frontend)
-- `database.py`: SQLite tables (`users`, `sessions`, `progress`, `lesson_completions`, `password_resets`, `failed_logins`)
+- `database.py`: connects to PostgreSQL (Neon) with pg8000 and creates the tables (`users`, `sessions`, `progress`, `lesson_completions`, `password_resets`, `failed_logins`)
+- `settings.py`: reads the secret settings from `backend/.env`
 - `security.py`: password hashing and session tokens
 - `login_limits.py`: blocks password guessing (5 wrong tries per username, 20 per IP)
 - `email_sender.py`: sends reset emails, or saves them to `outbox.log` when no email server is set up
-- `.env.example`: copy to `.env` for email settings
+- `.env.example`: copy to `.env` for the database address and email settings
 - `progress_logic.py`: cleaning and merging progress, and calculating XP
 - `tests/test_api.py`: API tests
-- `datasikho.db`: the database file (created automatically, not committed)
+- `drop_test_schema.py`: deletes a test schema after the browser tests
+- `migrate_sqlite_to_postgres.py`: one-time copy of accounts from the old SQLite file (`datasikho.db`) into Neon
 
 ## How to add a lesson
 
@@ -117,18 +125,20 @@ The check can also use `__output__` (everything the student's code printed) and 
 
 ## Testing
 
-API tests:
+All tests use the same Neon database, but each run works in its own **schema** (a separate set of tables inside the database). Real student data in the normal `public` schema is never touched.
+
+API tests (they create a random test schema and delete it at the end):
 
 ```
 cd backend
 .venv\Scripts\python -m pytest -v
 ```
 
-Browser tests (need `npm install playwright` and `npx playwright install chromium`). Start the server on a throw-away database first, so test accounts don't end up in the real one. Use a fresh one each run, because the login limits remember wrong tries for 15 minutes:
+Browser tests (need `npm install playwright` and `npx playwright install chromium`). Start the server on a test schema first:
 
 ```
 cd backend
-set DATASIKHO_DB=test.db
+set DATASIKHO_DB_SCHEMA=browser_test
 set DATASIKHO_OUTBOX=test-outbox.log
 .venv\Scripts\python -m uvicorn main:app --port 8000
 ```
@@ -137,6 +147,13 @@ Then in another terminal:
 
 ```
 node tests/test-all-lessons.cjs    # every lesson: solution passes, starter fails, example runs
-set OUTBOX_PATH=backend	est-outbox.log
+set OUTBOX_PATH=backend\test-outbox.log
 node tests/test-accounts.cjs       # accounts, leaderboard, lockout, reset, change password
+```
+
+Afterwards, stop the server and delete the test schema. Do this before the next run too, because the login limits remember wrong tries for 15 minutes:
+
+```
+cd backend
+.venv\Scripts\python drop_test_schema.py browser_test
 ```

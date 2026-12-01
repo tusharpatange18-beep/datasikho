@@ -1,5 +1,6 @@
 fastapi==0.165.0
 uvicorn==0.55.0
+pg8000==1.31.7     # PostgreSQL driver in pure Python (no DLLs)
 # only needed for running the tests
 httpx
 pytest

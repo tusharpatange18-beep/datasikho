@@ -6,22 +6,40 @@
 
 import os
 import sys
+import secrets
 import tempfile
 
-# Use a throw-away database file for the tests (set BEFORE importing main)
-TEST_FOLDER = tempfile.mkdtemp()
-TEST_DATABASE = os.path.join(TEST_FOLDER, "test.db")
-os.environ["DATASIKHO_DB"] = TEST_DATABASE
-# Emails go to a test outbox file, never to a real email server
-os.environ["DATASIKHO_OUTBOX"] = os.path.join(TEST_FOLDER, "outbox.log")
-os.environ["SMTP_HOST"] = ""
+import pytest
 
 # Let the tests import main.py from the backend folder
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+# The tests use the real Neon database (DATABASE_URL in backend/.env),
+# but inside their OWN schema with a random name, which is deleted at the end.
+# So real student data is never touched. (Set BEFORE importing main.)
+TEST_SCHEMA = "test_" + secrets.token_hex(4)
+os.environ["DATASIKHO_DB_SCHEMA"] = TEST_SCHEMA
+
+# Emails go to a test outbox file, never to a real email server
+TEST_FOLDER = tempfile.mkdtemp()
+os.environ["DATASIKHO_OUTBOX"] = os.path.join(TEST_FOLDER, "outbox.log")
+os.environ["SMTP_HOST"] = ""
+
+import settings   # loads backend/.env
+if os.environ.get("DATABASE_URL", "") == "":
+    pytest.skip("DATABASE_URL is not set in backend/.env, so the API tests can't run.", allow_module_level=True)
+
 from fastapi.testclient import TestClient
 from main import app, days_ago_text
 from progress_logic import LESSON_XP
+from database import drop_schema
+
+
+@pytest.fixture(scope="module", autouse=True)
+def delete_test_schema_at_the_end():
+    """After all tests in this file: delete the test schema and its tables."""
+    yield
+    drop_schema(TEST_SCHEMA)
 
 counter = {"value": 0}
 
@@ -96,7 +114,7 @@ def test_password_is_not_stored_as_plain_text():
     username = new_username()
     signup(client, username, password="mysecretpass")
     connection = get_connection()
-    row = connection.execute("SELECT password_hash FROM users WHERE username = ?", (username,)).fetchone()
+    row = connection.execute("SELECT password_hash FROM users WHERE username = %s", (username,)).fetchone()
     connection.close()
     assert "mysecretpass" not in row["password_hash"]
 
@@ -246,7 +264,6 @@ def test_future_dates_become_today():
 # =====================================================================
 
 import re
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from database import get_connection, create_tables
 
@@ -311,8 +328,8 @@ def test_wrong_logins_count_down_then_lock():
     assert "wait" in locked.json()["detail"]
 
     # Pretend the wrong tries happened 20 minutes ago: unlocked again
-    twenty_minutes_ago = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
-    run_sql("UPDATE failed_logins SET attempted_at = ? WHERE username = ?", (twenty_minutes_ago, username.lower()))
+    twenty_minutes_ago = datetime.now(timezone.utc) - timedelta(minutes=20)
+    run_sql("UPDATE failed_logins SET attempted_at = %s WHERE username = %s", (twenty_minutes_ago, username.lower()))
     assert login(client, username, "rightpass").status_code == 200
 
 
@@ -390,8 +407,8 @@ def test_reset_link_expires_after_one_hour():
     signup(TestClient(app), username)
     TestClient(app).post("/api/forgot-password", json={"email": username + "@example.com"})
     token = last_reset_token()
-    one_minute_ago = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
-    run_sql("UPDATE password_resets SET expires_at = ?", (one_minute_ago,))
+    one_minute_ago = datetime.now(timezone.utc) - timedelta(minutes=1)
+    run_sql("UPDATE password_resets SET expires_at = %s", (one_minute_ago,))
     response = TestClient(app).post("/api/reset-password", json={"token": token, "new_password": "newpassword"})
     assert response.status_code == 400
 
@@ -463,27 +480,21 @@ def test_change_email():
     assert client.get("/api/me").json()["user"]["email"] == "new_" + username + "@example.com"
 
 
-def test_old_database_gets_the_email_column():
-    """A database made before emails existed is upgraded automatically."""
-    old_path = os.path.join(TEST_FOLDER, "old.db")
-    old_connection = sqlite3.connect(old_path)
-    old_connection.execute(
-        "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, "
-        "avatar TEXT NOT NULL, password_hash TEXT NOT NULL, password_salt TEXT NOT NULL, created_at TEXT NOT NULL)"
-    )
-    old_connection.execute("INSERT INTO users (username, avatar, password_hash, password_salt, created_at) VALUES ('oldie', 'x', 'h', 's', 'now')")
-    old_connection.commit()
-    old_connection.close()
+def test_creating_tables_twice_is_safe():
+    """The server creates the tables every time it starts; that must not break anything."""
+    username = new_username()
+    signup(TestClient(app), username)
+    create_tables()
+    create_tables()
+    assert login(TestClient(app), username, "secret123").status_code == 200
 
-    os.environ["DATASIKHO_DB"] = old_path
-    try:
-        create_tables()
-        connection = get_connection()
-        row = connection.execute("SELECT username, email FROM users").fetchone()
-        connection.close()
-        assert row["username"] == "oldie" and row["email"] is None
-    finally:
-        os.environ["DATASIKHO_DB"] = TEST_DATABASE
+
+def test_tests_use_their_own_schema():
+    """Make sure the tests never write into the real (public) schema."""
+    connection = get_connection()
+    row = connection.execute("SELECT current_schema() AS name").fetchone()
+    connection.close()
+    assert row["name"] == TEST_SCHEMA
 
 
 def test_zz_many_wrong_logins_from_one_computer_are_blocked():

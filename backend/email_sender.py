@@ -13,31 +13,7 @@ import smtplib
 from datetime import datetime
 from email.message import EmailMessage
 
-from database import BACKEND_FOLDER
-
-
-def load_env_file():
-    """Read KEY=value lines from backend/.env into the environment settings."""
-    env_path = os.path.join(BACKEND_FOLDER, ".env")
-    if not os.path.exists(env_path):
-        return
-
-    with open(env_path, encoding="utf-8") as env_file:
-        for line in env_file:
-            line = line.strip()
-            # Skip empty lines and comments
-            if line == "" or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            # A setting that already exists (for example from the terminal) wins
-            if key not in os.environ:
-                os.environ[key] = value
-
-
-# Read the .env file once when the server starts
-load_env_file()
+from settings import BACKEND_FOLDER   # importing settings also loads backend/.env
 
 
 def get_outbox_path():
