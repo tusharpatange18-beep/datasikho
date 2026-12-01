@@ -1,0 +1,14 @@
+# Python
+backend/.venv/
+__pycache__/
+.pytest_cache/
+
+# Databases (student accounts and passwords hashes - never commit)
+*.db
+
+# Email settings (contain your email password) and saved test emails
+backend/.env
+*outbox.log
+
+# Node
+node_modules/

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Datasikho · Learn Data Science by Coding</title>
+  <meta name="description" content="Learn Python, Data Science, Machine Learning and Deep Learning by writing real code in your browser, with Bitto the robot.">
+
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+
+  <!-- CodeMirror: the code editor with colours and line numbers -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/dracula.min.css">
+
+  <!-- Our styles -->
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+  <!-- Top bar: logo, menu, player stats -->
+  <header class="top-bar">
+    <a href="#/" class="logo"><span class="logo-text">Data<span>sikho</span></span></a>
+    <nav class="nav-links">
+      <a href="#/" data-page="">Map</a>
+      <a href="#/playground" data-page="playground">Playground</a>
+      <a href="#/leaderboard" data-page="leaderboard">Leaderboard</a>
+      <a href="#/badges" data-page="badges">Badges</a>
+    </nav>
+    <div class="player-stats" id="player-stats"></div>
+  </header>
+
+  <!-- Every page is drawn inside here by app.js -->
+  <main id="page"></main>
+
+  <footer class="footer">
+    <span id="python-status" class="python-status loading">Loading Python...</span>
+    <span>Made for curious learners · Real Python runs in your browser</span>
+  </footer>
+
+  <!-- Popup window (celebrations) -->
+  <div id="modal" class="modal hidden"></div>
+
+  <!-- CodeMirror scripts -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
+
+  <!-- Our scripts (order matters: lessons first, app last) -->
+  <script src="js/lessons.js"></script>
+  <script src="js/progress.js"></script>
+  <script src="js/runner.js"></script>
+  <script src="js/account.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
