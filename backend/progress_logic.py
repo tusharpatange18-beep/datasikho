@@ -10,7 +10,7 @@
 import os
 import re
 
-from database import BACKEND_FOLDER
+from settings import BACKEND_FOLDER
 
 NO_HELP_BONUS_XP = 10   # must match NO_HELP_BONUS_XP in frontend/js/progress.js
 LESSONS_FILE = os.path.join(BACKEND_FOLDER, "..", "frontend", "js", "lessons.js")
