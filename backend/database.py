@@ -12,6 +12,8 @@
 import os
 import re
 import ssl
+import time
+import threading
 from urllib.parse import urlparse, unquote
 
 import pg8000.dbapi
@@ -22,6 +24,18 @@ from settings import BACKEND_FOLDER   # also loads backend/.env
 # A schema is a separate "folder" of tables inside one database.
 # Tests use their own schema so they never touch real student data.
 SCHEMA_NAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_]{0,50}$")
+
+# ---------------------------------------------------------------------
+# Connection pool
+# Opening a new encrypted connection to Neon takes about 0.7 seconds,
+# but a query on an open connection takes about 0.06 seconds.
+# So we keep a few open connections and reuse them.
+# ---------------------------------------------------------------------
+MAX_IDLE_CONNECTIONS = 5        # how many open connections we keep for reuse
+CHECK_AFTER_IDLE_SECONDS = 60   # test a connection that waited longer than this before reusing it
+
+idle_connections = []             # open connections waiting to be reused
+pool_lock = threading.Lock()      # many requests run at the same time; only one may touch the list at once
 
 
 # ---------------------------------------------------------------------
@@ -59,8 +73,10 @@ class QueryResult:
 class DatabaseConnection:
     """An open connection to PostgreSQL."""
 
-    def __init__(self, raw_connection):
+    def __init__(self, raw_connection, schema_name):
         self.raw_connection = raw_connection
+        self.schema_name = schema_name    # the schema this connection is set to use
+        self.last_used = time.time()      # when it was last given back to the pool
 
     def execute(self, sql, values=()):
         """Run one SQL statement. Use %s in the SQL for each value."""
@@ -72,7 +88,37 @@ class DatabaseConnection:
         self.raw_connection.commit()
 
     def close(self):
-        self.raw_connection.close()
+        """Give the connection back to the pool so the next request can reuse it.
+        Anything not committed is undone first, so the next user starts clean."""
+        try:
+            self.raw_connection.rollback()
+        except Exception:
+            # The connection is broken: really close it instead of keeping it
+            self.close_for_real()
+            return
+
+        self.last_used = time.time()
+        with pool_lock:
+            if len(idle_connections) < MAX_IDLE_CONNECTIONS:
+                idle_connections.append(self)
+                return
+        # The pool is full: really close this one
+        self.close_for_real()
+
+    def close_for_real(self):
+        try:
+            self.raw_connection.close()
+        except Exception:
+            pass  # it was already broken; nothing more to do
+
+    def still_works(self):
+        """Quick test that the database still answers (Neon may have closed an idle connection)."""
+        try:
+            self.raw_connection.cursor().execute("SELECT 1")
+            self.raw_connection.rollback()
+            return True
+        except Exception:
+            return False
 
 
 # ---------------------------------------------------------------------
@@ -87,8 +133,42 @@ def get_schema_name():
     return schema_name
 
 
+def take_idle_connection():
+    """Take a reusable open connection from the pool, or None if there is none."""
+    with pool_lock:
+        if len(idle_connections) == 0:
+            return None
+        return idle_connections.pop()
+
+
 def get_connection():
-    """Open a connection to the database."""
+    """Get a connection: reuse an open one if possible, otherwise open a new one."""
+    schema_name = get_schema_name()
+
+    # 1. Try the open connections first
+    connection = take_idle_connection()
+    while connection is not None:
+        waited_seconds = time.time() - connection.last_used
+        usable = True
+        if waited_seconds > CHECK_AFTER_IDLE_SECONDS and not connection.still_works():
+            usable = False
+        if usable:
+            # Make sure it uses the right schema (it normally already does)
+            if connection.schema_name != schema_name:
+                connection.execute("SET search_path TO " + schema_name)
+                connection.commit()
+                connection.schema_name = schema_name
+            return connection
+        # Broken: throw it away and try the next one
+        connection.close_for_real()
+        connection = take_idle_connection()
+
+    # 2. No usable open connection: open a new one
+    return open_new_connection(schema_name)
+
+
+def open_new_connection(schema_name):
+    """Open a brand-new connection to the database."""
     database_url = os.environ.get("DATABASE_URL", "")
     if database_url == "":
         raise RuntimeError(
@@ -109,10 +189,11 @@ def get_connection():
         ssl_context=ssl.create_default_context(),
         timeout=30,
     )
-    connection = DatabaseConnection(raw_connection)
+    connection = DatabaseConnection(raw_connection, schema_name)
 
-    # Use the right schema (tables are looked up there)
-    connection.execute("SET search_path TO " + get_schema_name())
+    # Use the right schema (tables are looked up there). Committed, so it stays for the whole connection.
+    connection.execute("SET search_path TO " + schema_name)
+    connection.commit()
     return connection
 
 
