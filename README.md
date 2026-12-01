@@ -30,6 +30,22 @@ cd backend
 
 Then open http://localhost:8000. The same server shows the website and answers the `/api/...` requests.
 
+## Putting it online (Render)
+
+The project includes `render.yaml`, which sets up a free web service in Render's Singapore region, the same region as the Neon database. `.python-version` pins Python 3.14.
+
+1. On render.com, click **New > Blueprint** and pick this GitHub repository.
+2. Render asks for two values:
+   - `DATABASE_URL`: the same Neon connection string as in `backend/.env`.
+   - `PUBLIC_SITE_URL`: the site's address, for example `https://datasikho.onrender.com`. You'll know it after the first deploy. Then set it under **Environment** and deploy again.
+3. Click **Apply**. Render installs the packages, starts the server and checks `/api/health`.
+
+Things to know about the free plan:
+
+- The site sleeps after 15 minutes without visitors. The next visitor waits about a minute while it wakes up. All data is safe in Neon.
+- Render's free plan blocks email ports (SMTP), so reset emails can't be sent from it. They are printed in the service's **Logs** tab instead, where you can copy the reset link. To send real emails, either upgrade the Render plan and add the `SMTP_...` settings, or use an email service with an HTTP API (for example Resend or Brevo).
+- Render handles HTTPS. The start command uses `--proxy-headers`, so the login limits see each visitor's real IP address, and the login cookie is marked Secure.
+
 ## Accounts and leaderboard
 
 - Students can learn as a **guest**. Progress is then saved only in their browser.

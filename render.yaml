@@ -1,0 +1,31 @@
+# =====================================================================
+# render.yaml
+# Tells Render how to run Datasikho (a "Blueprint").
+# In Render: New -> Blueprint -> pick this GitHub repo. Render reads this file.
+# =====================================================================
+
+services:
+  - type: web
+    runtime: python
+    name: datasikho
+    region: singapore          # same region as the Neon database = fast queries
+    plan: free
+
+    # Install the Python packages
+    buildCommand: pip install -r backend/requirements.txt
+
+    # Start the server. Render tells us which port to use in $PORT.
+    # --proxy-headers: Render sits in front of us, so read the real visitor's
+    # IP address and https from the headers Render adds.
+    startCommand: cd backend && python -m uvicorn main:app --host 0.0.0.0 --port $PORT --proxy-headers
+
+    # Render checks this page to know the server is running
+    healthCheckPath: /api/health
+
+    envVars:
+      # Your Neon connection string (Render asks you for it, it is never stored in Git)
+      - key: DATABASE_URL
+        sync: false
+      # The site's public address, e.g. https://datasikho.onrender.com (used in reset emails)
+      - key: PUBLIC_SITE_URL
+        sync: false

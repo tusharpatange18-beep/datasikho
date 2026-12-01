@@ -527,3 +527,24 @@ def test_outbox_works_even_if_the_console_cannot_show_emoji(monkeypatch):
     email_sender.save_to_outbox("emoji_test@example.com", "Hi", "Hello from Bitto 🤖")
     assert "emoji_test@example.com" in read_outbox()
     assert len(calls) == 2   # first try failed, second (safe) one worked
+
+
+def test_health_check_works_without_login():
+    response = TestClient(app).get("/api/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_login_cookie_is_secure_when_site_is_https(monkeypatch):
+    """Online, Render handles HTTPS in front of us; the cookie must still be marked Secure."""
+    monkeypatch.setenv("PUBLIC_SITE_URL", "https://datasikho.onrender.com")
+    response = signup(TestClient(app), new_username())
+    cookie_header = response.headers.get("set-cookie", "")
+    assert "Secure" in cookie_header
+    assert "HttpOnly" in cookie_header
+
+
+def test_login_cookie_is_not_secure_on_plain_localhost(monkeypatch):
+    monkeypatch.setenv("PUBLIC_SITE_URL", "")
+    response = signup(TestClient(app), new_username())
+    assert "Secure" not in response.headers.get("set-cookie", "")

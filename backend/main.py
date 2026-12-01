@@ -8,6 +8,7 @@
 # Run it from the backend folder:
 #   .venv\Scripts\python -m uvicorn main:app --port 8000
 # Then open http://localhost:8000
+# Online it runs on Render (see render.yaml in the project folder).
 # =====================================================================
 
 import os
@@ -149,6 +150,17 @@ def set_new_password(connection, user_id, new_password):
     connection.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
 
 
+def site_uses_https(request):
+    """True when the site is opened over HTTPS.
+
+    Online (on Render), HTTPS is handled by Render in front of our server, so we also
+    look at PUBLIC_SITE_URL. Then the login cookie is never sent over plain HTTP.
+    """
+    if request.url.scheme == "https":
+        return True
+    return os.environ.get("PUBLIC_SITE_URL", "").startswith("https://")
+
+
 def start_session(connection, user_id, request, response):
     """Log the user in: save a new session and put its token in a cookie."""
     token = make_session_token()
@@ -167,7 +179,7 @@ def start_session(connection, user_id, request, response):
         max_age=SESSION_DAYS * 24 * 60 * 60,
         httponly=True,                              # JavaScript can't read it (safer)
         samesite="lax",                             # not sent from other websites
-        secure=request.url.scheme == "https",       # only over HTTPS when online
+        secure=site_uses_https(request),            # only sent over HTTPS when online
     )
 
 
@@ -633,6 +645,16 @@ def leaderboard(request: Request, period: str = "week"):
         }
     finally:
         connection.close()
+
+
+# ---------------------------------------------------------------------
+# Health check: Render calls this to see if the server is running.
+# It doesn't touch the database, so it stays fast even while Neon is asleep.
+# ---------------------------------------------------------------------
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
 
 
 # ---------------------------------------------------------------------
